@@ -1,0 +1,294 @@
+import React, { useState, useEffect } from 'react';
+import '../styles/PrivacyVotingApp.css';
+import SurveyList from './SurveyList';
+import VotingInterface from './VotingInterface';
+import ResultsDisplay from './ResultsDisplay';
+import { getContract, switchToSepolia } from '../utils/web3Utils';
+import { ethers } from 'ethers';
+
+export interface Survey {
+  id: number;
+  title: string;
+  description: string;
+  options: string[];
+  votes: number[];
+  totalVotes: number;
+  votingEndTime: number;
+  revealEndTime: number;
+  active: boolean;
+  revealed: boolean;
+}
+
+interface PrivacyVotingAppProps {
+  walletAddress: string;
+  onDisconnect: () => void;
+}
+
+const PrivacyVotingApp: React.FC<PrivacyVotingAppProps> = ({
+  walletAddress,
+  onDisconnect,
+}) => {
+  const [surveys, setSurveys] = useState<Survey[]>([]);
+  const [selectedSurveyId, setSelectedSurveyId] = useState<number | null>(null);
+  const [userVotes, setUserVotes] = useState<Set<number>>(new Set());
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [contract, setContract] = useState<any>(null);
+  const [isOwner, setIsOwner] = useState(false);
+
+  // 初始化合约和加载调查
+  useEffect(() => {
+    const initializeApp = async () => {
+      try {
+        setLoading(true);
+        setError(null);
+
+        // 切换到 Sepolia 网络
+        await switchToSepolia();
+
+        // 获取合约实例
+        const contractInstance = await getContract();
+        setContract(contractInstance);
+
+        // 检查是否是合约所有者
+        try {
+          const owner = await contractInstance.owner();
+          setIsOwner(owner.toLowerCase() === walletAddress.toLowerCase());
+        } catch (err) {
+          console.log('无法检查所有者状态');
+        }
+
+        // 尝试从合约加载调查
+        try {
+          const surveyCount = await contractInstance.getSurveyCount();
+          console.log('合约中的调查数:', surveyCount.toString());
+
+          if (surveyCount > 0) {
+            // 从合约加载调查
+            const loadedSurveys: Survey[] = [];
+            for (let i = 0; i < surveyCount; i++) {
+              const surveyData = await contractInstance.getSurveyDetails(i);
+              loadedSurveys.push({
+                id: i,
+                title: surveyData.title,
+                description: surveyData.description,
+                options: surveyData.options,
+                votes: surveyData.decryptedVotes.map((v: any) => Number(v)),
+                totalVotes: Number(surveyData.totalVotes),
+                votingEndTime: Number(surveyData.votingEndTime) * 1000,
+                revealEndTime: Number(surveyData.revealEndTime) * 1000,
+                active: surveyData.active,
+                revealed: surveyData.revealed,
+              });
+            }
+            setSurveys(loadedSurveys);
+          } else {
+            // 如果合约中没有调查，使用模拟数据
+            setMockSurveys();
+          }
+        } catch (err) {
+          console.error('加载合约调查失败:', err);
+          setMockSurveys();
+        }
+      } catch (err: any) {
+        console.error('初始化失败:', err);
+        setError(err.message || '初始化应用失败');
+        setMockSurveys();
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const setMockSurveys = () => {
+      const mockSurveys: Survey[] = [
+        {
+          id: 0,
+          title: '你最喜欢的编程语言？',
+          description: '选择您最常用或最喜欢的编程语言',
+          options: ['JavaScript', 'Python', 'TypeScript', 'Rust'],
+          votes: [245, 189, 156, 98],
+          totalVotes: 688,
+          votingEndTime: Date.now() + 7 * 24 * 60 * 60 * 1000,
+          revealEndTime: Date.now() + 14 * 24 * 60 * 60 * 1000,
+          active: true,
+          revealed: false,
+        },
+        {
+          id: 1,
+          title: '你认为 Web3 的未来如何？',
+          description: '对区块链和去中心化应用的看法',
+          options: ['非常看好', '有潜力但需观察', '持怀疑态度', '不确定'],
+          votes: [312, 428, 156, 104],
+          totalVotes: 1000,
+          votingEndTime: Date.now() + 5 * 24 * 60 * 60 * 1000,
+          revealEndTime: Date.now() + 12 * 24 * 60 * 60 * 1000,
+          active: true,
+          revealed: false,
+        },
+      ];
+      setSurveys(mockSurveys);
+    };
+
+    initializeApp();
+  }, [walletAddress]);
+
+  const handleVote = async (optionId: number) => {
+    try {
+      if (!contract || selectedSurveyId === null) {
+        setError('合约未初始化或未选择调查');
+        return;
+      }
+
+      // 生成加密投票和承诺（这里使用简化的实现）
+      const salt = ethers.id(Math.random().toString());
+      const encryptedChoice = ethers.id(optionId.toString());
+      const commitment = ethers.id(optionId.toString() + salt);
+
+      console.log('投票参数:', {
+        surveyId: selectedSurveyId,
+        encryptedChoice,
+        commitment,
+      });
+
+      // 调用合约的 castEncryptedVote 函数
+      const tx = await contract.castEncryptedVote(
+        selectedSurveyId,
+        encryptedChoice,
+        commitment
+      );
+
+      console.log('交易哈希:', tx.hash);
+
+      // 等待交易确认
+      const receipt = await tx.wait();
+      console.log('交易确认:', receipt);
+
+      // 更新本地状态
+      setSurveys(surveys.map(survey => {
+        if (survey.id === selectedSurveyId) {
+          const newVotes = [...survey.votes];
+          newVotes[optionId]++;
+          return {
+            ...survey,
+            votes: newVotes,
+            totalVotes: survey.totalVotes + 1,
+          };
+        }
+        return survey;
+      }));
+      setUserVotes(new Set([...userVotes, selectedSurveyId]));
+      setError(null);
+    } catch (err: any) {
+      console.error('投票失败:', err);
+      setError(err.reason || err.message || '投票失败');
+    }
+  };
+
+  const handleRevealResults = async () => {
+    try {
+      if (!contract || selectedSurveyId === null) {
+        setError('合约未初始化或未选择调查');
+        return;
+      }
+
+      // 调用合约的揭示结果函数
+      const tx = await contract.revealSurveyResults(selectedSurveyId);
+      await tx.wait();
+
+      setSurveys(surveys.map(survey => {
+        if (survey.id === selectedSurveyId) {
+          return {
+            ...survey,
+            revealed: true,
+            active: false,
+          };
+        }
+        return survey;
+      }));
+    } catch (err: any) {
+      console.error('揭示结果失败:', err);
+      setError(err.message || '揭示结果失败');
+    }
+  };
+
+  const handleDisconnect = () => {
+    // 清除所有状态
+    setSurveys([]);
+    setSelectedSurveyId(null);
+    setUserVotes(new Set());
+    setLoading(true);
+    setError(null);
+    setContract(null);
+    setIsOwner(false);
+    
+    // 调用父组件的断开连接函数
+    onDisconnect();
+  };
+
+  const selectedSurvey = selectedSurveyId !== null ? surveys[selectedSurveyId] : null;
+
+  if (loading) {
+    return (
+      <div className="loading-container">
+        <div className="spinner"></div>
+        <p>初始化应用中...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="privacy-voting-app">
+      <header className="app-header">
+        <div className="header-content">
+          <h1>🔐 隐私投票系统</h1>
+          <p>基于同态加密的完全隐私投票平台</p>
+          {isOwner && <p style={{ color: '#4CAF50', fontSize: '12px' }}>✓ 合约所有者</p>}
+        </div>
+        <div className="header-actions">
+          <div className="wallet-info">
+            <span className="wallet-badge">
+              <span className="wallet-icon">👛</span>
+              {walletAddress.slice(0, 6)}...{walletAddress.slice(-4)}
+            </span>
+          </div>
+          <button className="disconnect-btn" onClick={handleDisconnect}>
+            断开连接
+          </button>
+        </div>
+      </header>
+
+      {error && (
+        <div className="error-banner">
+          <p>⚠️ {error}</p>
+          <button onClick={() => setError(null)}>关闭</button>
+        </div>
+      )}
+
+      <main className="app-main">
+        {selectedSurvey === null ? (
+          <SurveyList
+            surveys={surveys}
+            userVotes={userVotes}
+            onSelectSurvey={setSelectedSurveyId}
+          />
+        ) : selectedSurvey.revealed ? (
+          <ResultsDisplay
+            survey={selectedSurvey}
+            onBack={() => setSelectedSurveyId(null)}
+          />
+        ) : (
+          <VotingInterface
+            survey={selectedSurvey}
+            walletAddress={walletAddress}
+            hasVoted={userVotes.has(selectedSurvey.id)}
+            onVote={handleVote}
+            onRevealResults={handleRevealResults}
+            onBack={() => setSelectedSurveyId(null)}
+          />
+        )}
+      </main>
+    </div>
+  );
+};
+
+export default PrivacyVotingApp;
